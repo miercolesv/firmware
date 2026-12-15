@@ -27,3 +27,17 @@ pio run -e lilygo-t-embed-cc1101
 ```
 
 On hardware, check the result against a known steady signal in a controlled setup. Cancel a pass, re-enter Auto Search, try a rescan, and check that RF Config still shows the original frequency. Confirm that the display and other RF views work normally after leaving.
+
+### macOS build helper
+
+Start with Git, Xcode Command Line Tools and Python 3.11 or 3.12. Run these commands in Terminal to build from a new checkout.
+
+```sh
+git clone --branch feature/cc1101-auto-search --depth 1 https://github.com/miercolesv/firmware.git bruce-auto-search
+cd bruce-auto-search
+bash tests/cc1101_auto_search/Build.command
+```
+
+The helper runs the host test, fetches submodules and uses a Python virtual environment inside `.pio`. It downloads the toolchain and dependencies on the first run. It verifies the merged image and prints its SHA-256 hash. It leaves the device untouched.
+
+The output `Bruce-lilygo-t-embed-cc1101.bin` includes the bootloader, partition table and application. Use it only with an installation method that accepts a full image. Replacing a bootloader or partition table can remove a launcher or make existing data inaccessible. Back up your settings first.
