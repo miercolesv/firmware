@@ -11,6 +11,9 @@
 #include "modules/rf/rf_spectrum.h"
 #include "modules/rf/rf_utils.h"
 #include "modules/rf/rf_waterfall.h"
+#if defined(T_EMBED_1101)
+#include "modules/rf/rf_auto_search.h"
+#endif
 #include "modules/rf/rf_protopirate.h"
 
 void RFMenu::optionsMenu() {
@@ -20,6 +23,9 @@ void RFMenu::optionsMenu() {
         {"ProtoPirate",     rf_protopirate            },
         {"Record RAW",      rf_raw_record             }, // Pablo-Ortiz-Lopez
         {"Custom SubGhz",   sendCustomRF              },
+#endif
+#if defined(T_EMBED_1101)
+        {"Auto Search",     rf_auto_search            },
 #endif
         {"Spectrum",        rf_spectrum               },
 #if !defined(LITE_VERSION)
