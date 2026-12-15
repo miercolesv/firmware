@@ -9,6 +9,9 @@
 #include "modules/rfid/rfid125.h"
 #include "modules/rfid/srix_tool.h" //added for srix Tool
 #include "modules/rfid/tag_o_matic.h"
+#if defined(T_EMBED_1101)
+#include "modules/rfid/nfc_inspector.h"
+#endif
 
 #ifndef LITE_VERSION
 #include "modules/rfid/emv_reader.hpp"
@@ -17,6 +20,9 @@ void RFIDMenu::optionsMenu() {
     options = {
 #if !defined(REMOVE_RFID_HW_INTERFACE)  // Remove Hardware interface menu due to lack of external GPIO
         {"Read tag",    [=]() { TagOMatic(); }                     },
+#if defined(T_EMBED_1101)
+        {"NFC Inspector", nfcInspector                              },
+#endif
 #ifndef LITE_VERSION
         {"Read EMV",    [=]() { EMVReader(); }                     },
         {"Read 125kHz", [=]() { RFID125(); }                       },

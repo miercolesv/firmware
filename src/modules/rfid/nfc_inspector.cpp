@@ -1,0 +1,188 @@
+#include "core/display.h"
+#if defined(T_EMBED_1101)
+#include "PN532.h"
+#include "nfc_inspector.h"
+
+namespace {
+using namespace nfc_inspector;
+
+enum class Scan { Found, Empty, Cancelled, Error };
+
+// Use the onboard PN532 only. The regular read mode can also inspect private
+// data blocks. Here the only tag commands are Type 2 READ(0) and GET_VERSION.
+struct InspectorReader {
+    Adafruit_PN532 nfc;
+    bool cancelled = false;
+
+    explicit InspectorReader(TwoWire *wire) : nfc(PN532_IRQ, PN532_RF_REST, wire) {
+        nfc.i2c_dev->setExternalWire(true);
+    }
+    ~InspectorReader() {
+        nfc.reset(); // end the field and abort any outstanding passive poll
+        // The Bruce Adafruit fork allocates this wrapper but has no destructor.
+        delete nfc.i2c_dev;
+        nfc.i2c_dev = nullptr;
+    }
+    InspectorReader(const InspectorReader &) = delete;
+    InspectorReader &operator=(const InspectorReader &) = delete;
+
+    bool stop() {
+        if (returnToMenu || check(EscPress)) cancelled = true;
+        return cancelled;
+    }
+
+    bool ready(uint32_t limit) {
+        const uint32_t start = millis();
+        do {
+            if (stop()) return false;
+            if (digitalRead(PN532_IRQ) == LOW) return true;
+            delay(3);
+        } while (millis() - start < limit);
+        return false;
+    }
+
+    template <size_t N>
+    Scan command(uint8_t (&request)[N], uint8_t *frame, size_t count, uint32_t limit) {
+        if (stop()) return Scan::Cancelled;
+        nfc.writecommand(request, N);
+        delay(1);
+        if (!ready(250) || !nfc.readack()) return cancelled ? Scan::Cancelled : Scan::Error;
+        delay(1);
+        if (!ready(limit)) return cancelled ? Scan::Cancelled : Scan::Empty;
+        uint8_t raw[57] = {};
+        if (count > sizeof(raw) - 1 || !nfc.i2c_dev->read(raw, count + 1) || raw[0] != PN532_I2C_READY)
+            return Scan::Error;
+        memcpy(frame, raw + 1, count);
+        return Scan::Found;
+    }
+
+    Scan inspect(Tag &tag) {
+        if (!nfc.begin() || !nfc.getFirmwareVersion()) return Scan::Error;
+        uint8_t select[] = {PN532_COMMAND_INLISTPASSIVETARGET, 1, PN532_MIFARE_ISO14443A};
+        uint8_t frame[56] = {};
+        Scan result = command(select, frame, sizeof(frame), 15000);
+        if (result != Scan::Found) return result;
+        if (validFrame(frame, sizeof(frame), 0x4b) && frame[3] == 3 && !frame[7]) return Scan::Empty;
+        if (!parseSelection(tag, frame, sizeof(frame))) return Scan::Error;
+
+        if (tag.type2Candidate()) {
+            uint8_t pages[] = {PN532_COMMAND_INDATAEXCHANGE, 1, 0x30, 0};
+            if (command(pages, frame, 26, 350) == Scan::Found) parsePages(tag, frame, 26);
+            if (tag.uid[0] == 4 && !cancelled) {
+                uint8_t version[] = {PN532_COMMAND_INDATAEXCHANGE, 1, 0x60};
+                if (command(version, frame, 18, 350) == Scan::Found) parseVersion(tag, frame, 18);
+            }
+        }
+        return cancelled ? Scan::Cancelled : Scan::Found;
+    }
+};
+
+Scan scanOnce(Tag &tag) {
+    I2CLease bus = i2cLeaseBus(I2CBusId::Sys);
+    if (!bus) return Scan::Error;
+    bus.setClock(100000);
+    bus.setTimeOut(50);
+    InspectorReader reader(bus.wire());
+    return reader.inspect(tag);
+}
+
+String hexBytes(const uint8_t *p, unsigned size, bool spaces = true) {
+    static const char digits[] = "0123456789ABCDEF";
+    String result;
+    result.reserve(size * 3);
+    for (unsigned i = 0; i < size; ++i) {
+        if (spaces && i) result += ' ';
+        result += digits[p[i] >> 4];
+        result += digits[p[i] & 15];
+    }
+    return result;
+}
+
+void textAt(const String &value, int x, int y, int size = 1) {
+    tft.setTextSize(size);
+    tft.drawString(value, x, y, 1);
+}
+
+void panel(const String &right, const char *footer) {
+    const auto fg = bruceConfig.priColor, bg = bruceConfig.bgColor;
+    tft.fillScreen(bg);
+    tft.setTextDatum(0);
+    tft.fillRect(0, 0, tftWidth, 27, fg);
+    tft.setTextColor(bg, fg);
+    textAt("NFC Inspector", 10, 6, 2);
+    tft.setTextSize(1);
+    tft.drawRightString(right, tftWidth - 10, 10, 1);
+    tft.setTextColor(fg, bg);
+    tft.drawFastHLine(10, tftHeight - 24, tftWidth - 20, fg);
+    textAt(footer, 10, tftHeight - 16);
+}
+
+void field(int y, const String &label, const String &value) {
+    textAt(label, 10, y + 4);
+    textAt(value, 90, y, value.length() * 12 <= unsigned(tftWidth - 100) ? 2 : 1);
+}
+
+void details(const Tag &tag, int page) {
+    const Model model = identify(tag);
+    const int pages = tag.type2Candidate() ? 3 : 2;
+    panel(String(page + 1) + " / " + String(pages), "Turn: details    Press: rescan    Back: exit");
+    if (page == 0) {
+        textAt(model.name, 10, 35, tftWidth >= 300 ? 2 : 1);
+        textAt(model.userBytes ? "VERSION MATCH" : "FAMILY HINT", 10, 56);
+        field(74, "Vendor hint", manufacturer(tag));
+        field(100, "UID", hexBytes(tag.uid, tag.uidSize, false));
+        textAt("ISO 14443-A    13.56 MHz    " + String(tag.uidSize) + "-byte UID", 10, 128);
+    } else if (page == 1) {
+        uint8_t atqa[] = {uint8_t(tag.atqa >> 8), uint8_t(tag.atqa)};
+        field(35, "ATQA", hexBytes(atqa, 2));
+        field(63, "SAK", hexBytes(&tag.sak, 1));
+        field(91, "ISO-DEP", tag.sak & 0x20 ? "Advertised" : "Not advertised");
+        field(119, "NFC-DEP", tag.sak & 0x40 ? "Advertised" : "Not advertised");
+    } else {
+        field(34, "User memory", model.userBytes ? String(model.userBytes) + " bytes" : String("Unknown"));
+        field(59, "NDEF area", tag.mapped() ? String(tag.areaBytes()) + " bytes" : String("Unknown"));
+        String access = "Unknown";
+        if (tag.mapped() && !(tag.cc[3] & 0x0f)) access = "Allowed";
+        if (tag.mapped() && (tag.cc[3] & 0x0f) == 0x0f) access = "Denied";
+        field(84, "CC write", access);
+        textAt("CC       " + (tag.hasCC ? hexBytes(tag.cc, 4) : String("Unavailable")), 10, 112);
+        textAt("Version  " + (tag.hasVersion ? hexBytes(tag.version, 8) : String("Unavailable")), 10, 129);
+    }
+}
+
+} // namespace
+
+void nfcInspector() {
+    if (bruceConfigPins.rfidModule != PN532_I2C_MODULE) {
+        displayError("Select PN532-I2C in Config", true);
+        return;
+    }
+    while (!returnToMenu) {
+        panel("NFC-A", "Back: cancel");
+        textAt("Hold tag near antenna", 10, 57, tftWidth >= 270 ? 2 : 1);
+        textAt("Reading public tag information", 10, 91);
+        textAt("One tag at a time   /   15 seconds", 10, 109);
+        Tag tag;
+        Scan result = scanOnce(tag);
+        if (result == Scan::Cancelled || returnToMenu) return;
+        int page = 0;
+        if (result == Scan::Found) details(tag, page);
+        else {
+            panel("NFC-A", "Press: retry    Back: exit");
+            textAt(result == Scan::Empty ? "No NFC-A tag found" : "PN532 read error", 10, 60, tftWidth >= 265 ? 2 : 1);
+            textAt("Move the tag closer and try again.", 10, 99);
+        }
+        while (!returnToMenu) {
+            if (check(EscPress)) return;
+            if (check(SelPress)) break;
+            const int direction = int(check(NextPress)) - int(check(PrevPress));
+            if (direction && result == Scan::Found) {
+                const int count = tag.type2Candidate() ? 3 : 2;
+                page = (page + count + direction) % count;
+                details(tag, page);
+            }
+            delay(15);
+        }
+    }
+}
+#endif
