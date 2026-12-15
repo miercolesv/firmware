@@ -35,8 +35,11 @@ struct InspectorReader {
         const uint32_t start = millis();
         do {
             if (stop()) return false;
-            if (digitalRead(PN532_IRQ) == LOW) return true;
-            delay(3);
+            // Same ready-byte polling as Read tag. An interrupt alone is not
+            // a reliable indication that the I2C response is available.
+            uint8_t status = 0;
+            if (nfc.i2c_dev->read(&status, 1) && status == PN532_I2C_READY) return true;
+            delay(8);
         } while (millis() - start < limit);
         return false;
     }
@@ -48,7 +51,7 @@ struct InspectorReader {
         delay(1);
         if (!ready(250) || !nfc.readack()) return cancelled ? Scan::Cancelled : Scan::Error;
         delay(1);
-        if (!ready(limit)) return cancelled ? Scan::Cancelled : Scan::Empty;
+        if (!ready(limit)) return cancelled ? Scan::Cancelled : Scan::Error;
         uint8_t raw[57] = {};
         if (count > sizeof(raw) - 1 || !nfc.i2c_dev->read(raw, count + 1) || raw[0] != PN532_I2C_READY)
             return Scan::Error;
@@ -56,11 +59,22 @@ struct InspectorReader {
         return Scan::Found;
     }
 
-    Scan inspect(Tag &tag) {
+    Scan configure() {
+        if (stop()) return Scan::Cancelled;
         if (!nfc.begin() || !nfc.getFirmwareVersion()) return Scan::Error;
+        // Limit each selection so we can start a fresh poll on an empty
+        // response. Consume RFConfiguration's reply before sending selection.
+        uint8_t retries[] = {PN532_COMMAND_RFCONFIGURATION, 0x05, 0xff, 0x01, 0x02};
+        uint8_t reply[9] = {};
+        Scan result = command(retries, reply, sizeof(reply), 500);
+        if (result != Scan::Found) return result;
+        return validFrame(reply, sizeof(reply), 0x33) ? Scan::Found : Scan::Error;
+    }
+
+    Scan poll(Tag &tag, uint32_t limit) {
         uint8_t select[] = {PN532_COMMAND_INLISTPASSIVETARGET, 1, PN532_MIFARE_ISO14443A};
         uint8_t frame[56] = {};
-        Scan result = command(select, frame, sizeof(frame), 15000);
+        Scan result = command(select, frame, sizeof(frame), limit);
         if (result != Scan::Found) return result;
         if (validFrame(frame, sizeof(frame), 0x4b) && frame[3] == 3 && !frame[7]) return Scan::Empty;
         if (!parseSelection(tag, frame, sizeof(frame))) return Scan::Error;
@@ -74,6 +88,29 @@ struct InspectorReader {
             }
         }
         return cancelled ? Scan::Cancelled : Scan::Found;
+    }
+
+    Scan inspect(Tag &tag) {
+        Scan result = configure();
+        const uint32_t start = millis();
+        bool recovered = false;
+        for (;;) {
+            if (stop()) return Scan::Cancelled;
+            if (result == Scan::Error) {
+                // Reset once to clear any outstanding command or stale frame.
+                if (recovered) return Scan::Error;
+                recovered = true;
+                result = configure();
+            }
+            if (result == Scan::Cancelled || result == Scan::Error) return result;
+            const uint32_t elapsed = millis() - start;
+            if (elapsed >= 15000) return result == Scan::Empty ? Scan::Empty : Scan::Error;
+            const uint32_t left = 15000 - elapsed;
+            if (result == Scan::Empty && left < 150) return Scan::Empty;
+            result = poll(tag, left < 1000 ? left : 1000);
+            if (result == Scan::Found || result == Scan::Cancelled) return result;
+            if (result == Scan::Empty) delay(25);
+        }
     }
 };
 
@@ -124,11 +161,12 @@ void field(int y, const String &label, const String &value) {
 
 void details(const Tag &tag, int page) {
     const Model model = identify(tag);
-    const int pages = tag.type2Candidate() ? 3 : 2;
+    const int pages = tag.pageCount();
     panel(String(page + 1) + " / " + String(pages), "Turn: details    Press: rescan    Back: exit");
     if (page == 0) {
         textAt(model.name, 10, 35, tftWidth >= 300 ? 2 : 1);
-        textAt(model.userBytes ? "VERSION MATCH" : "FAMILY HINT", 10, 56);
+        textAt(tag.classicBlocks() ? "SAK MATCH  /  COMPATIBLE PROFILE" :
+               (model.userBytes ? "VERSION MATCH" : "FAMILY HINT"), 10, 56);
         field(74, "Vendor hint", manufacturer(tag));
         field(100, "UID", hexBytes(tag.uid, tag.uidSize, false));
         textAt("ISO 14443-A    13.56 MHz    " + String(tag.uidSize) + "-byte UID", 10, 128);
@@ -138,6 +176,13 @@ void details(const Tag &tag, int page) {
         field(63, "SAK", hexBytes(&tag.sak, 1));
         field(91, "ISO-DEP", tag.sak & 0x20 ? "Advertised" : "Not advertised");
         field(119, "NFC-DEP", tag.sak & 0x40 ? "Advertised" : "Not advertised");
+    } else if (tag.classicBlocks()) {
+        const unsigned blocks = tag.classicBlocks();
+        field(34, "Total memory", String(blocks * 16) + " bytes");
+        field(59, "Sectors", String(blocks == 256 ? 40 : blocks / 4));
+        field(84, "Blocks", String(blocks) + " x 16 bytes");
+        textAt("Nominal layout from SAK", 10, 112);
+        textAt("Compatible chips may share this profile.", 10, 129);
     } else {
         field(34, "User memory", model.userBytes ? String(model.userBytes) + " bytes" : String("Unknown"));
         field(59, "NDEF area", tag.mapped() ? String(tag.areaBytes()) + " bytes" : String("Unknown"));
@@ -177,7 +222,7 @@ void nfcInspector() {
             if (check(SelPress)) break;
             const int direction = int(check(NextPress)) - int(check(PrevPress));
             if (direction && result == Scan::Found) {
-                const int count = tag.type2Candidate() ? 3 : 2;
+                const int count = tag.pageCount();
                 page = (page + count + direction) % count;
                 details(tag, page);
             }

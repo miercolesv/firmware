@@ -63,11 +63,28 @@ int main() {
     assert(!parseVersion(t,denied.data(),denied.size()));
     auto classic = frame({0xd5,0x4b,1,1,0,4,8,4,4,1,2,3});
     assert(parseSelection(t,classic.data(),classic.size()));
-    assert(!strcmp(identify(t).name,"Classic-like") && !strcmp(manufacturer(t),"Not encoded"));
+    assert(!strcmp(identify(t).name,"MIFARE Classic 1K") && !strcmp(manufacturer(t),"Not encoded"));
+    assert(t.classicBlocks()==64 && t.pageCount()==3);
     assert(!parseVersion(t,ver.data(),ver.size()) && !parsePages(t,cc.data(),cc.size()));
     assert(!t.hasVersion && !t.hasCC);
     t.uid[0]=0x08;
     assert(!strcmp(manufacturer(t),"Random ID"));
+    const Bytes classic4k[] = {
+        frame({0xd5,0x4b,1,1,0,2,0x18,4,0x11,1,2,3}),
+        frame({0xd5,0x4b,1,1,0,0x42,0x18,7,4,1,2,3,4,5,6}),
+        frame({0xd5,0x4b,1,1,0,0x42,0x18,4,0x08,1,2,3})
+    };
+    for (const auto &f : classic4k) {
+        assert(parseSelection(t,f.data(),f.size()));
+        assert(!strcmp(identify(t).name,"MIFARE Classic 4K"));
+        assert(t.pageCount()==3 && t.classicBlocks()==256 && !identify(t).userBytes);
+        assert(!t.type2Candidate() && !parsePages(t,cc.data(),cc.size()));
+        assert(!parseVersion(t,ver.data(),ver.size()));
+    }
+    t.sak=0x38; // A combined ISO-DEP response cannot establish the Classic layout.
+    assert(!t.classicBlocks() && t.pageCount()==2 && !strcmp(identify(t).name,"ISO-DEP"));
+    t.sak=9;
+    assert(t.classicBlocks()==20 && !strcmp(identify(t).name,"MIFARE Mini"));
     auto dep = frame({0xd5,0x4b,1,1,0,0x84,0x20,10,5,1,2,3,4,5,6,7,8,9,2,0});
     assert(parseSelection(t,dep.data(),dep.size()));
     assert(!strcmp(identify(t).name,"ISO-DEP") && t.uid[9]==9 && !t.type2Candidate());
@@ -82,5 +99,5 @@ int main() {
         assert(!parseSelection(t,malformed.data(),malformed.size()));
     }
     assert(!parseSelection(t,nullptr,0));
-    std::puts("PASS: nine profiles, memory sizes, unknowns, 4/7/10-byte UIDs, bad status, mismatched and malformed frames.");
+    std::puts("PASS: Classic 4K, 1K, Mini, nine Type 2 profiles, memory, UIDs and malformed frames.");
 }

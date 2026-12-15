@@ -21,6 +21,17 @@ struct Tag {
     bool type2Candidate() const {
         return uidSize == 7 && sak == 0 && atqa == 0x0044;
     }
+    // Final SAK, not ATQA. A mapped 4-byte ID can retain the double-size ATQA.
+    // Compatible implementations including MIFARE Plus can share these SAKs.
+    unsigned classicBlocks() const {
+        switch (sak) {
+            case 0x18: return 256;
+            case 0x08: return 64;
+            case 0x09: return 20;
+            default: return 0;
+        }
+    }
+    unsigned pageCount() const { return (type2Candidate() || classicBlocks()) ? 3 : 2; }
     bool mapped() const { return hasCC && cc[0] == 0xe1 && (cc[1] >> 4) == 1 && cc[2] != 0; }
     unsigned areaBytes() const { return mapped() ? 8u * cc[2] : 0; }
 };
@@ -90,7 +101,9 @@ inline Model identify(const Tag &tag) {
     }
     if (tag.sak & 0x20) return {"ISO-DEP", 0};
     if (tag.sak & 0x40) return {"NFC-DEP", 0};
-    if (tag.sak == 0x08 || tag.sak == 0x18 || tag.sak == 0x09) return {"Classic-like", 0};
+    if (tag.sak == 0x18) return {"MIFARE Classic 4K", 0};
+    if (tag.sak == 0x08) return {"MIFARE Classic 1K", 0};
+    if (tag.sak == 0x09) return {"MIFARE Mini", 0};
     if (tag.type2Candidate()) return {tag.mapped() ? "NFC Type 2" : "Possible Type 2", 0};
     return {"NFC-A", 0};
 }
