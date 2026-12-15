@@ -50,6 +50,8 @@ public:
     int write(int cardBaudRate = PN532_MIFARE_ISO14443A);
     int write_ndef();
     int emulate() override;
+    // Only the interactive T-Embed I2C menu supplies this callback.
+    void (*onReaderWait)(unsigned secondsLeft) = nullptr;
     int load();
     int save(const String &filename);
     String emulationCaveat() const override;

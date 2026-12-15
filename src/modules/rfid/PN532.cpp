@@ -8,6 +8,7 @@
 
 #include "PN532.h"
 #include "apdu.h"
+#include "pn532_target_wait.h"
 #include "core/bus_HAL.h"
 #include "core/display.h"
 #include "core/i2c_finder.h"
@@ -28,10 +29,16 @@
 #endif
 
 namespace {
+bool targetCancelled() {
+    if (check(EscPress)) returnToMenu = true;
+    return returnToMenu;
+}
+
 bool waitReadyPreferIrq(Adafruit_PN532 &nfc, uint16_t timeoutMs) {
     if (nfc._irq >= 0) {
         uint32_t start = millis();
         while (digitalRead(nfc._irq) != LOW) {
+            if (targetCancelled()) return false;
             if (timeoutMs != 0 && (millis() - start) > timeoutMs) return false;
             delay(1);
             yield();
@@ -42,6 +49,7 @@ bool waitReadyPreferIrq(Adafruit_PN532 &nfc, uint16_t timeoutMs) {
 }
 
 bool sendCommandCheckAckPreferIrq(Adafruit_PN532 &nfc, uint8_t *cmd, uint8_t cmdLen, uint16_t timeoutMs) {
+    if (targetCancelled()) return false;
     nfc.writecommand(cmd, cmdLen);
     delay(1);
     if (!waitReadyPreferIrq(nfc, timeoutMs)) {
@@ -75,7 +83,8 @@ bool setParametersIso14443_4Picc(Adafruit_PN532 &nfc) {
 
 bool tgInitAsTargetIrq(
     Adafruit_PN532 &nfc, const uint8_t sensRes[2], const uint8_t nfcid1[3], const uint8_t nfcid2[8],
-    const uint8_t pad[8], const uint8_t sysCode[2], bool piccOnly
+    const uint8_t pad[8], const uint8_t sysCode[2], bool piccOnly,
+    pn532_wait::Progress progress, pn532_wait::Result &startResult
 ) {
     // Mode/SEL_RES differ by target type (T4T vs FeliCa) - see inline
     // comments below. MifareParams/FeliCaParams are both mandatory fields
@@ -142,9 +151,15 @@ bool tgInitAsTargetIrq(
         0x45
     };
 
-    // Response isn't fixed-latency - it waits for a reader to actually
-    // activate. 1500ms cut off real activations; 5000ms doesn't.
-    if (!sendCommandCheckAckPreferIrq(nfc, target, sizeof(target), 5000)) {
+    if (progress) {
+        auto wait = [&](uint32_t timeout, pn532_wait::Progress tick) {
+            auto ready = [&]() { return digitalRead(nfc._irq) == LOW; };
+            return pn532_wait::poll(timeout, tick, ready, targetCancelled);
+        };
+        startResult = pn532_wait::start(nfc, target, sizeof(target), wait, progress);
+        if (startResult != pn532_wait::Result::Ready) return false;
+        // A ready interrupt still needs a valid response below.
+    } else if (!sendCommandCheckAckPreferIrq(nfc, target, sizeof(target), 5000)) {
         PN532_DBG("[PN532] TgInitAsTarget: sendCommandCheckAck failed\n");
         return false;
     }
@@ -165,7 +180,7 @@ bool tgInitAsTargetIrq(
         // self-releases (0x29) without a real activation - reject and re-arm.
         if (status == 0x04) {
             PN532_DBG("[PN532] TgInitAsTarget: status byte=0x04 (known-bad on this bench unit, rejecting)\n");
-            nfc.inRelease(); // already armed at RF level - release before re-arming
+            if (!progress) nfc.inRelease(); // interactive sessions reset on exit
             return false;
         }
         PN532_DBG("[PN532] TgInitAsTarget: status byte=0x%02X (accepted)\n", status);
@@ -522,7 +537,7 @@ int PN532::emulate() {
         (int)emulatedNdefMessage.size(),
         (int)hasNdefFile
     );
-    if (!wantFelica && !hasNdefFile) return FAILURE;
+    if (!wantFelica && !hasNdefFile) return onReaderWait ? NOT_IMPLEMENTED : FAILURE;
 
     std::vector<uint8_t> ndefFile;
     if (hasNdefFile) {
@@ -538,6 +553,8 @@ int PN532::emulate() {
     uint32_t start = millis();
     uint32_t nextArmTry = 0;
     bool targetReady = false;
+    bool readerTimedOut = false;
+    uint32_t lastActivity = 0;
 
     if (_use_i2c && _i2cLease) {
         // PN532 target mode is sensitive to ESP32 I2C timing/clock stretching. Through the lease
@@ -555,6 +572,10 @@ int PN532::emulate() {
         // Irrelevant to FeliCa's POL_REQ/POL_RES (always auto-answered).
         if (!setParametersIso14443_4Picc(nfc)) {
             PN532_DBG("[PN532] emulate: SetParameters(fISO14443-4_PICC) failed\n");
+            if (onReaderWait) {
+                nfc.reset();
+                return FAILURE;
+            }
         }
     }
 
@@ -629,6 +650,9 @@ int PN532::emulate() {
     bool dbgWasReady = false;
 #endif
     while (millis() - start < 60000) {
+        // Once activated, do not spend the original minute spinning on
+        // repeated idle status frames from a reader that has gone away.
+        if (onReaderWait && targetReady && millis() - lastActivity >= 4000) break;
         if (check(EscPress) || returnToMenu) {
             PN532_DBG("[PN532] emulate: exiting loop (EscPress/returnToMenu)\n");
             returnToMenu = true;
@@ -636,7 +660,18 @@ int PN532::emulate() {
         }
         yield();
         if (!targetReady && millis() >= nextArmTry) {
-            targetReady = tgInitAsTargetIrq(nfc, sensRes, nfcid1, nfcid2, pad, sysCode, !wantFelica);
+            pn532_wait::Result state = pn532_wait::Result::Error;
+            targetReady = tgInitAsTargetIrq(
+                nfc, sensRes, nfcid1, nfcid2, pad, sysCode, !wantFelica, onReaderWait, state
+            );
+            if (onReaderWait && !targetReady) {
+                readerTimedOut = state == pn532_wait::Result::NoReader;
+                break;
+            }
+            if (onReaderWait) {
+                lastActivity = millis();
+                onReaderWait(0);
+            }
             nextArmTry = millis() + 300;
             currentFile = TagFile::NONE;
             if (targetReady) targetArmed = true;
@@ -677,7 +712,7 @@ int PN532::emulate() {
         bool gotData = tgGetDataIrq(nfc, request, sizeof(request), &request_len, &tgStatus);
         // Chip can be briefly unresponsive to the first TgGetData after
         // arming - a couple short retries before giving up on the session.
-        for (uint8_t retry = 0; !gotData && retry < 3; retry++) {
+        for (uint8_t retry = 0; !gotData && !returnToMenu && retry < 3; retry++) {
             delay(50);
             gotData = tgGetDataIrq(nfc, request, sizeof(request), &request_len, &tgStatus);
             if (gotData)
@@ -687,6 +722,10 @@ int PN532::emulate() {
                     retry == 0 ? "y" : "ies"
                 );
         }
+        if (returnToMenu) break;
+        // A finished or disconnected reader must not start another silent
+        // minute of retries. Keep serving requests until the reader leaves.
+        if (onReaderWait && (!gotData || tgStatus == 0x29)) break;
         if (!gotData) {
             PN532_DBG("[PN532] emulate: tgGetData transport failure -> re-arming\n");
             nfc.inRelease();
@@ -712,6 +751,7 @@ int PN532::emulate() {
             continue;
         }
 
+        lastActivity = millis();
         if (wantFelica) {
             // Identity-only (see emulationCaveat()): a real FeliCa command
             // arrived after POL_REQ/POL_RES, but there's no data to answer with.
@@ -799,12 +839,13 @@ int PN532::emulate() {
             response = kSwNotSupported;
         }
 
-        hadInteraction = true;
+        if (!onReaderWait) hadInteraction = true; // preserve the CLI result convention
         if (response.empty() || response.size() > 254) {
             PN532_DBG(
                 "[PN532] emulate: built empty/oversized response (%d bytes) -> re-arming\n",
                 (int)response.size()
             );
+            if (onReaderWait) break;
             nfc.inRelease();
             targetReady = false;
             delay(20);
@@ -817,13 +858,27 @@ int PN532::emulate() {
             response[response.size() - 1]
         );
         if (!tgSetDataIrq(nfc, response.data(), static_cast<uint8_t>(response.size()))) {
+            if (onReaderWait) break;
             PN532_DBG("[PN532] emulate: tgSetData failed -> re-arming\n");
             nfc.inRelease();
             targetReady = false;
             delay(20);
+        } else {
+            hadInteraction = true;
         }
     }
 
+    if (onReaderWait) {
+        // InRelease is an initiator command. Abort the pending wait on the
+        // onboard reset line instead, then restore reader mode if staying here.
+        nfc.reset();
+        if (!returnToMenu) {
+            delay(10);
+            nfc.wakeup();
+        }
+        if (hadInteraction) return SUCCESS;
+        return readerTimedOut ? TAG_NOT_PRESENT : FAILURE;
+    }
     nfc.inRelease();
     PN532_DBG(
         "[PN532] emulate: loop exit hadInteraction=%d targetArmed=%d returnToMenu=%d\n",

@@ -94,6 +94,7 @@ private:
     void check_card();
     void write_custom_uid();
     void clone_card();
+    bool stopAfterTargetError(int result);
     void emulate_card();
     void erase_card();
     void write_data();

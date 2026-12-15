@@ -22,6 +22,18 @@
 #define SCAN_DUMP_SIZE 5
 
 namespace {
+#if defined(T_EMBED_1101)
+void readerWaitStatus(unsigned secondsLeft) {
+    const int y = tftHeight - 23;
+    tft.fillRect(7, y, tftWidth - 14, 17, bruceConfig.bgColor);
+    tft.setTextSize(1);
+    tft.setTextColor(bruceConfig.priColor, bruceConfig.bgColor);
+    const String status = secondsLeft ? String("Waiting for reader  ") + String(secondsLeft) + "s"
+                                      : String("Reader connected");
+    tft.drawString(status + "   BACK to stop", 10, y + 3, 1);
+}
+#endif
+
 void displaySmallErrorToast(const String &txt) {
     constexpr int textSize = FP;
     int boxWidth = txt.length() * LW * textSize + 18;
@@ -61,7 +73,14 @@ TagOMatic::~TagOMatic() {
 
 void TagOMatic::set_rfid_module() {
     switch (bruceConfigPins.rfidModule) {
-        case PN532_I2C_MODULE: _rfid = new PN532(PN532::CONNECTION_TYPE::I2C); break;
+        case PN532_I2C_MODULE: {
+            auto *pn532 = new PN532(PN532::CONNECTION_TYPE::I2C);
+#if defined(T_EMBED_1101)
+            pn532->onReaderWait = readerWaitStatus;
+#endif
+            _rfid = pn532;
+            break;
+        }
 #ifdef M5STICK
         case PN532_I2C_SPI_MODULE: _rfid = new PN532(PN532::CONNECTION_TYPE::I2C_SPI); break;
 #endif
@@ -228,7 +247,13 @@ void TagOMatic::display_banner() {
     tft.setTextSize(FP);
     padprintln("");
     tft.setTextColor(getColorVariation(bruceConfig.priColor), bruceConfig.bgColor);
-    padprintln("Press [OK] to change mode.");
+#if defined(T_EMBED_1101)
+    if ((current_state == EMULATE_MODE || current_state == EMULATE_NDEF_MODE) &&
+        bruceConfigPins.rfidModule == PN532_I2C_MODULE)
+        padprintln("Hold near an active NFC reader.");
+    else
+#endif
+        padprintln("Press [OK] to change mode.");
     tft.setTextColor(bruceConfig.priColor, bruceConfig.bgColor);
     padprintln("");
 }
@@ -380,9 +405,25 @@ void TagOMatic::clone_card() {
     set_state(READ_MODE);
 }
 
+// End an unsuccessful attempt once. Do not select EMULATE_MODE again on
+// timeout or failure, which previously retried automatically on the next loop.
+bool TagOMatic::stopAfterTargetError(int result) {
+#if defined(T_EMBED_1101)
+    if (bruceConfigPins.rfidModule == PN532_I2C_MODULE && result != RFIDInterface::SUCCESS) {
+        if (result == RFIDInterface::TAG_NOT_PRESENT) displayWarning("No NFC reader detected.");
+        else if (result == RFIDInterface::NOT_IMPLEMENTED) displayWarning("Unsupported NDEF content.");
+        else displayError("PN532 communication failed.");
+        delayWithReturn(1400);
+        returnToMenu = true;
+        return true;
+    }
+#endif
+    return false;
+}
+
 void TagOMatic::emulate_card() {
     int result = _rfid->emulate();
-    if (returnToMenu) return;
+    if (returnToMenu || stopAfterTargetError(result)) return;
 
     switch (result) {
         case RFIDInterface::SUCCESS:
@@ -426,7 +467,7 @@ void TagOMatic::emulate_ndef_data() {
     }
 
     int result = _rfid->emulate();
-    if (returnToMenu) return;
+    if (returnToMenu || stopAfterTargetError(result)) return;
 
     switch (result) {
         case RFIDInterface::SUCCESS:
